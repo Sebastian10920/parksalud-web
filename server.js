@@ -1,7 +1,6 @@
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
-const nodemailer = require('nodemailer');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -168,59 +167,70 @@ function saveDB(data) {
   fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
 }
 
-function loadGmailConfig() {
-  if (process.env.GMAIL_USER && process.env.GMAIL_APP_PASS) {
-    return {
-      user: process.env.GMAIL_USER.trim(),
-      appPass: process.env.GMAIL_APP_PASS.replace(/\s+/g, '')
-    };
+function loadMailConfig() {
+  const brevoKey = (process.env.BREVO_API_KEY || "").trim();
+  const brevoSender = (process.env.BREVO_SENDER_EMAIL || process.env.GMAIL_USER || "").trim();
+
+  if (brevoKey && brevoSender) {
+    return { apiKey: brevoKey, senderEmail: brevoSender };
   }
+
   if (fs.existsSync(GMAIL_CFG_FILE)) {
-    const parsed = JSON.parse(fs.readFileSync(GMAIL_CFG_FILE, 'utf8'));
-    return {
-      user: (parsed.user || '').trim(),
-      appPass: (parsed.appPass || '').replace(/\s+/g, '')
-    };
+    try {
+      const parsed = JSON.parse(fs.readFileSync(GMAIL_CFG_FILE, 'utf8'));
+      return {
+        apiKey: (parsed.brevoApiKey || "").trim(),
+        senderEmail: (parsed.senderEmail || parsed.user || "").trim()
+      };
+    } catch (_) {}
   }
-  return { user: "", appPass: "" };
+
+  return { apiKey: "", senderEmail: "" };
 }
 
 const pendingOtps = new Map();
 
 async function sendRealEmail(toEmail, subject, htmlContent) {
-  const cfg = loadGmailConfig();
-  if (!cfg.user || !cfg.appPass) {
-    console.log(`\n[FALTA CONFIGURAR CORREO REMITENTE] Para: ${toEmail} | Asunto: ${subject}`);
+  const cfg = loadMailConfig();
+  if (!cfg.apiKey || !cfg.senderEmail) {
+    console.log(`\n[FALTA CONFIGURAR BREVO] Para: ${toEmail} | Asunto: ${subject}`);
     return {
       sentReal: false,
-      error: "Falta configurar el correo remitente ParkSalud y su clave de 16 letras en '🔒 Acceso Interno'."
+      error: "Falta configurar BREVO_API_KEY y BREVO_SENDER_EMAIL en las variables de entorno de Render."
     };
   }
 
   try {
-    const transporter = nodemailer.createTransport({
-      host: "smtp.gmail.com",
-      port: 465,
-      secure: true,
-      auth: {
-        user: cfg.user,
-        pass: cfg.appPass
-      }
+    const response = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "accept": "application/json",
+        "api-key": cfg.apiKey,
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({
+        sender: { name: "ParkSalud Chile", email: cfg.senderEmail },
+        to: [{ email: toEmail }],
+        subject: subject,
+        htmlContent: htmlContent
+      })
     });
 
-    await transporter.sendMail({
-      from: `"ParkSalud Chile" <${cfg.user}>`,
-      to: toEmail,
-      subject: subject,
-      html: htmlContent
-    });
+    if (!response.ok) {
+      const errText = await response.text();
+      console.error("Error Brevo:", errText);
+      return {
+        sentReal: false,
+        error: "Brevo rechazó el envío. Revisa BREVO_API_KEY y que BREVO_SENDER_EMAIL sea el correo de tu cuenta Brevo."
+      };
+    }
 
     return { sentReal: true };
   } catch (err) {
-    console.error("Error enviando correo SMTP:", err.message);
+    console.error("Error de red con Brevo:", err.message);
     return {
       sentReal: false,
-      error: "Google rechazó el envío. Revisa que el correo remitente y la clave de 16 letras estén bien escritos."
+      error: "No se pudo conectar con Brevo. Intenta nuevamente en unos segundos."
     };
   }
 }
@@ -439,13 +449,13 @@ app.post('/api/admin/login', (req, res) => {
   const { user, pass } = req.body;
   if (user === 'admin' && pass === 'parksalud2026') {
     const db = loadDB();
-    const cfg = loadGmailConfig();
+    const cfg = loadMailConfig();
     return res.json({
       ok: true,
       users: db.users.map(({ pass, ...u }) => u),
       bookings: db.bookings,
-      senderConfigured: Boolean(cfg.user && cfg.appPass),
-      senderEmail: cfg.user || ""
+      senderConfigured: Boolean(cfg.apiKey && cfg.senderEmail),
+      senderEmail: cfg.senderEmail || ""
     });
   }
   res.status(401).json({ ok: false, error: "Credenciales de administrador incorrectas." });
@@ -453,21 +463,21 @@ app.post('/api/admin/login', (req, res) => {
 
 app.get('/api/admin/data', (req, res) => {
   const db = loadDB();
-  const cfg = loadGmailConfig();
+  const cfg = loadMailConfig();
   res.json({
     ok: true,
     users: db.users.map(({ pass, ...u }) => u),
     bookings: db.bookings,
-    senderConfigured: Boolean(cfg.user && cfg.appPass),
-    senderEmail: cfg.user || ""
+    senderConfigured: Boolean(cfg.apiKey && cfg.senderEmail),
+    senderEmail: cfg.senderEmail || ""
   });
 });
 
 app.post('/api/admin/gmail-sender', (req, res) => {
   const { senderEmail, appPass } = req.body;
   fs.writeFileSync(GMAIL_CFG_FILE, JSON.stringify({
-    user: (senderEmail || '').trim(),
-    appPass: (appPass || '').replace(/\s+/g, '')
+    senderEmail: (senderEmail || '').trim(),
+    brevoApiKey: (appPass || '').trim()
   }, null, 2));
   res.json({ ok: true });
 });

@@ -1,0 +1,5 @@
+node_modules/
+.session_secret
+gmail_config.json
+database.json.tmp
+.env
